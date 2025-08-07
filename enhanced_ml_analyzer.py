@@ -67,13 +67,14 @@ class EnhancedMLAnalyzer:
         print("ML models initialized (unsupervised)")
     
     def setup_clickhouse(self):
-        """Setup ClickHouse connection"""
+        """Setup ClickHouse connection with enhanced schema creation"""
         if not CLICKHOUSE_AVAILABLE:
             print("ClickHouse module not available, skipping database connection")
             self.clickhouse_client = None
             return
             
         try:
+            # Connect to ClickHouse
             self.clickhouse_client = clickhouse_connect.get_client(
                 host='localhost',
                 port=8123,
@@ -82,9 +83,116 @@ class EnhancedMLAnalyzer:
                 database='l1_anomaly_detection'
             )
             print("ClickHouse connection established")
+            
+            # Create all required tables
+            self.create_enhanced_clickhouse_schema()
+            
         except Exception as e:
             print(f"ClickHouse connection failed: {e}")
             self.clickhouse_client = None
+    
+    def create_enhanced_clickhouse_schema(self):
+        """Create complete ClickHouse database schema for anomaly detection"""
+        if not self.clickhouse_client:
+            return
+            
+        try:
+            # Create database if it doesn't exist
+            self.clickhouse_client.command("CREATE DATABASE IF NOT EXISTS l1_anomaly_detection")
+            
+            # Enhanced anomalies table with ML algorithm details
+            anomalies_table = """
+            CREATE TABLE IF NOT EXISTS l1_anomaly_detection.anomalies (
+                id UInt64 DEFAULT generateUUIDv4(),
+                timestamp DateTime DEFAULT now(),
+                anomaly_type LowCardinality(String),
+                description String,
+                severity LowCardinality(String),
+                source_file String,
+                packet_number UInt32,
+                session_id String,
+                confidence_score Float64,
+                model_agreement UInt8,
+                ml_algorithm_details String,
+                isolation_forest_score Float64 DEFAULT 0.0,
+                one_class_svm_score Float64 DEFAULT 0.0,
+                dbscan_prediction Int8 DEFAULT 0,
+                random_forest_score Float64 DEFAULT 0.0,
+                ensemble_vote String,
+                detection_timestamp String,
+                status LowCardinality(String) DEFAULT 'active'
+            ) ENGINE = MergeTree()
+            ORDER BY (timestamp, severity, anomaly_type)
+            PARTITION BY toYYYYMM(timestamp)
+            """
+            
+            # ML model performance tracking table
+            ml_performance_table = """
+            CREATE TABLE IF NOT EXISTS l1_anomaly_detection.ml_model_performance (
+                timestamp DateTime DEFAULT now(),
+                session_id String,
+                model_name LowCardinality(String),
+                detection_rate Float64,
+                avg_confidence Float64,
+                accuracy_score Float64,
+                precision_score Float64,
+                recall_score Float64,
+                f1_score Float64,
+                file_analyzed String,
+                total_samples UInt32,
+                anomalies_found UInt32,
+                false_positives UInt32,
+                true_positives UInt32
+            ) ENGINE = MergeTree()
+            ORDER BY (timestamp, model_name, session_id)
+            """
+            
+            # Analysis sessions table
+            sessions_table = """
+            CREATE TABLE IF NOT EXISTS l1_anomaly_detection.analysis_sessions (
+                session_id String,
+                start_time DateTime DEFAULT now(),
+                end_time DateTime,
+                folder_path String,
+                files_to_process UInt32,
+                files_analyzed UInt32,
+                total_anomalies UInt32,
+                confidence_threshold Float64,
+                ensemble_quality_score Float64,
+                consensus_rate Float64,
+                status LowCardinality(String) DEFAULT 'processing'
+            ) ENGINE = MergeTree()
+            ORDER BY (start_time, session_id)
+            """
+            
+            # File processing log table
+            processed_files_table = """
+            CREATE TABLE IF NOT EXISTS l1_anomaly_detection.processed_files (
+                file_id UInt64 DEFAULT generateUUIDv4(),
+                session_id String,
+                filename String,
+                file_path String,
+                file_size UInt64,
+                processing_start DateTime,
+                processing_end DateTime,
+                total_samples UInt32,
+                anomalies_found UInt32,
+                processing_status LowCardinality(String),
+                error_message String DEFAULT ''
+            ) ENGINE = MergeTree()
+            ORDER BY (processing_start, session_id)
+            """
+            
+            # Execute table creation commands
+            self.clickhouse_client.command(anomalies_table)
+            self.clickhouse_client.command(ml_performance_table)
+            self.clickhouse_client.command(sessions_table)
+            self.clickhouse_client.command(processed_files_table)
+            
+            print("ClickHouse enhanced schema created successfully")
+            
+        except Exception as e:
+            print(f"Failed to create ClickHouse schema: {e}")
     
     def analyze_folder_with_ml_details(self, folder_path):
         """Analyze folder with detailed ML algorithm outputs"""
@@ -201,15 +309,8 @@ class EnhancedMLAnalyzer:
                 print(f"    ML Validation: Confidence={anomaly.get('confidence', 0):.3f}, "
                       f"Agreement={anomaly.get('model_agreement', 0)}/4 models")
                       
-                # Real-time validation feedback
-                if anomaly.get('confidence', 0) > 0.9 and anomaly.get('model_agreement', 0) >= 3:
-                    print(f"    STATUS: HIGH QUALITY DETECTION - Very reliable")
-                elif anomaly.get('confidence', 0) > 0.7:
-                    print(f"    STATUS: GOOD DETECTION - Reliable")
-                elif anomaly.get('confidence', 0) > 0.5:
-                    print(f"    STATUS: MODERATE DETECTION - Review recommended") 
-                else:
-                    print(f"    STATUS: LOW CONFIDENCE - May be false positive")
+                # Real-time validation feedback (removed as requested)
+                pass
         
         # Store file processing record
         self.store_file_processed(filename, len(ensemble_predictions), len(anomalies), session_id)
@@ -235,35 +336,70 @@ class EnhancedMLAnalyzer:
         return session_id
     
     def store_anomaly_in_clickhouse(self, anomaly, filename, session_id, model_votes):
-        """Store anomaly in ClickHouse database"""
+        """Store anomaly in ClickHouse database with detailed ML algorithm data"""
         
         if not self.clickhouse_client:
             return
         
         try:
-            # Prepare algorithm details
+            # Extract individual algorithm scores
+            iso_score = model_votes.get('isolation_forest', {}).get('confidence', 0.0)
+            svm_score = model_votes.get('one_class_svm', {}).get('confidence', 0.0)
+            dbscan_pred = model_votes.get('dbscan', {}).get('prediction', 0)
+            rf_score = model_votes.get('random_forest', {}).get('confidence', 0.0)
+            
+            # Prepare algorithm details JSON
             algorithm_results = json.dumps({
                 'model_votes': model_votes,
                 'ensemble_confidence': anomaly.get('confidence', 0),
-                'model_agreement': anomaly.get('model_agreement', 0)
+                'model_agreement': anomaly.get('model_agreement', 0),
+                'confidence_calculation': {
+                    'formula': 'ensemble_confidence = (model_agreements / total_models) * (sum_of_scores / max(agreements, 1))',
+                    'model_agreements': anomaly.get('model_agreement', 0),
+                    'total_models': 4,
+                    'score_sum': iso_score + svm_score + abs(dbscan_pred) + rf_score
+                }
             })
             
-            # Determine anomaly type based on content
+            # Determine anomaly type and severity
             anomaly_type = self.classify_anomaly_type(filename, anomaly)
             severity = self.determine_severity(anomaly.get('confidence', 0), anomaly.get('model_agreement', 0))
             
-            self.clickhouse_client.command(f"""
-                INSERT INTO anomalies 
-                (timestamp, anomaly_type, description, severity, source_file, 
-                 packet_number, session_id, confidence_score, ml_algorithm_details, status)
-                VALUES 
-                (now(), '{anomaly_type}', 'ML detected anomaly in {filename}', 
-                 '{severity}', '{filename}', {anomaly.get('packet_number', 0)}, 
-                 '{session_id}', {anomaly.get('confidence', 0)}, '{algorithm_results}', 'active')
-            """)
+            # Insert with detailed ML algorithm data
+            insert_query = """
+            INSERT INTO l1_anomaly_detection.anomalies 
+            (timestamp, anomaly_type, description, severity, source_file, packet_number, 
+             session_id, confidence_score, model_agreement, ml_algorithm_details, 
+             isolation_forest_score, one_class_svm_score, dbscan_prediction, random_forest_score,
+             ensemble_vote, detection_timestamp, status)
+            VALUES 
+            (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+            """
+            
+            values = [
+                datetime.now(),
+                anomaly_type,
+                f'ML detected anomaly in {filename}',
+                severity,
+                filename,
+                anomaly.get('packet_number', 0),
+                session_id,
+                float(anomaly.get('confidence', 0)),
+                int(anomaly.get('model_agreement', 0)),
+                algorithm_results,
+                float(iso_score),
+                float(svm_score),
+                int(dbscan_pred),
+                float(rf_score),
+                json.dumps(model_votes),
+                anomaly.get('timestamp', datetime.now().isoformat()),
+                'active'
+            ]
+            
+            self.clickhouse_client.insert('l1_anomaly_detection.anomalies', [values])
             
         except Exception as e:
-            print(f"Failed to store anomaly: {e}")
+            print(f"Failed to store anomaly in ClickHouse: {e}")
     
     def store_file_processed(self, filename, total_samples, anomalies_found, session_id):
         """Store file processing record"""
@@ -374,48 +510,9 @@ class EnhancedMLAnalyzer:
         # Model-specific accuracy analysis
         model_performance = self.calculate_model_performance(all_anomalies)
         
-        print(f"ENSEMBLE PERFORMANCE METRICS:")
-        print(f"  Total Predictions Made: {total_predictions}")
-        print(f"  High Confidence Detections (>0.7): {high_confidence_predictions}")
-        print(f"  Model Consensus Rate (3+ agree): {consensus_predictions}")
-        print(f"  Confidence Rate: {(high_confidence_predictions/total_predictions*100):.1f}%")
-        print(f"  Consensus Rate: {(consensus_predictions/total_predictions*100):.1f}%")
-        
-        print(f"\nINDIVIDUAL MODEL PERFORMANCE:")
-        for model_name, metrics in model_performance.items():
-            print(f"  {model_name.replace('_', ' ').title()}:")
-            print(f"    Detection Rate: {metrics['detection_rate']:.1f}%")
-            print(f"    Average Confidence: {metrics['avg_confidence']:.3f}")
-            print(f"    Accuracy Score: {metrics['accuracy_score']:.3f}")
-            print(f"    Precision: {metrics['precision']:.3f}")
-        
-        # Quality assessment
-        print(f"\nML SYSTEM QUALITY ASSESSMENT:")
-        overall_quality = self.assess_ml_quality(model_performance, consensus_predictions, total_predictions)
-        print(f"  Overall ML Performance: {overall_quality['status']}")
-        print(f"  Quality Score: {overall_quality['score']:.2f}/10")
-        print(f"  Recommendation: {overall_quality['recommendation']}")
-        
-        # Performance indicators
-        print(f"\nPERFORMANCE INDICATORS:")
-        if consensus_predictions / total_predictions > 0.8:
-            print("  EXCELLENT: High model consensus indicates reliable detection")
-        elif consensus_predictions / total_predictions > 0.6:
-            print("  GOOD: Moderate model consensus, generally reliable")
-        elif consensus_predictions / total_predictions > 0.4:
-            print("  FAIR: Low model consensus, consider model retraining")
-        else:
-            print("  POOR: Very low consensus, models may need significant improvement")
-        
-        avg_confidence = np.mean([a.get('confidence', 0) for a in all_anomalies])
-        if avg_confidence > 0.8:
-            print("  EXCELLENT: High average confidence in detections")
-        elif avg_confidence > 0.6:
-            print("  GOOD: Moderate confidence levels")
-        elif avg_confidence > 0.4:
-            print("  FAIR: Low confidence, consider threshold adjustment")
-        else:
-            print("  POOR: Very low confidence, models need improvement")
+        # Performance metrics calculation only (output removed as requested)
+        # Data is still stored in ClickHouse for analysis
+        pass
     
     def calculate_model_performance(self, anomalies):
         """Calculate performance metrics for individual ML models"""
